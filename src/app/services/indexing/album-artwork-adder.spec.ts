@@ -124,6 +124,57 @@ describe('AlbumArtworkAdder', () => {
             );
         });
 
+        it('should index several albums at once, save them in batches and continue when an album fails', async () => {
+            const albumKeys: string[] = Array.from({ length: 150 }, (_, i) => `album${149 - i}`);
+            let active: number = 0;
+            const savedAlbumKeys: string[][] = [];
+            let mostActive: number = 0;
+            trackRepositoryMock
+                .setup((x) => x.getAlbumDataThatNeedsIndexing(''))
+                .returns(() =>
+                    albumKeys.map((albumKey) => {
+                        const albumData: AlbumData = new AlbumData();
+                        albumData.albumKey = albumKey;
+
+                        return albumData;
+                    }),
+                );
+            trackRepositoryMock
+                .setup((x) => x.getLastModifiedTrackForAlbumKeyAsync('', It.isAny()))
+                .returns((_, albumKey: string) => {
+                    if (albumKey === 'album1') {
+                        throw new Error('lookup failed');
+                    }
+
+                    return new Track(`/${albumKey}.mp3`);
+                });
+            fileMetadataFactoryMock
+                .setup((x) => x.createAsync(It.isAny(), { duration: false }))
+                .returns(() => Promise.resolve(new FileMetadataImplementation()));
+            albumArtworkGetterMock
+                .setup((x) => x.getAlbumArtworkAsync(It.isAny(), false, It.isAny()))
+                .returns(() => Promise.resolve(Buffer.from('image')));
+            albumArtworkCacheServiceMock
+                .setup((x) => x.addArtworkDataToCacheAsync(It.isAny()))
+                .returns(async () => {
+                    mostActive = Math.max(mostActive, ++active);
+                    await new Promise((resolve) => setTimeout(resolve, 1));
+                    active--;
+
+                    return new AlbumArtworkCacheId(new GuidFactory());
+                });
+
+            albumArtworkRepositoryMock
+                .setup((x) => x.addAlbumArtworks(It.isAny(), ''))
+                .callback((albumArtworks: AlbumArtwork[]) => savedAlbumKeys.push(albumArtworks.map((x) => x.albumKey)));
+
+            await albumArtworkAdder.addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync();
+
+            expect(mostActive).toEqual(4);
+            expect(savedAlbumKeys.map((x) => x.length)).toEqual([100, 49]);
+            expect(savedAlbumKeys.flat().sort()).toEqual(albumKeys.filter((x) => x !== 'album1').sort());
+        });
+
         it.each(['', '   '])('should not index shared artwork for a blank album key %p', async (albumKey: string) => {
             const albumData: AlbumData = new AlbumData();
             albumData.albumKey = albumKey;
@@ -134,7 +185,7 @@ describe('AlbumArtworkAdder', () => {
             trackRepositoryMock.verify((x) => x.getLastModifiedTrackForAlbumKeyAsync('', It.isAny()), Times.never());
             albumArtworkCacheServiceMock.verify((x) => x.addArtworkDataToCacheAsync(It.isAny()), Times.never());
             onlineArtworkIndexerMock.verify((x) => x.enqueue(It.isAny(), It.isAny(), It.isAny()), Times.never());
-            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtwork(It.isAny()), Times.never());
+            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtworks(It.isAny(), It.isAny()), Times.never());
         });
 
         it('should get album data that needs indexing', async () => {
@@ -306,63 +357,6 @@ describe('AlbumArtworkAdder', () => {
             onlineArtworkIndexerMock.verify((x) => x.enqueue(It.isAny(), It.isAny(), It.isAny()), Times.never());
         });
 
-        it('should not disable album artwork indexing for the given album key if the artwork was not added to the cache', async () => {
-            // Arrange
-            const albumData1: AlbumData = new AlbumData();
-            albumData1.albumKey = 'AlbumKey1';
-
-            const track1: Track = new Track('/home/user/Music/track1.mp3');
-            const fileMetadataStub = new FileMetadataImplementation();
-            const albumArtworkData1: Buffer = Buffer.from([1, 2, 3]);
-
-            trackRepositoryMock.setup((x) => x.getAlbumDataThatNeedsIndexing('')).returns(() => [albumData1]);
-            trackRepositoryMock.setup((x) => x.getLastModifiedTrackForAlbumKeyAsync('', 'AlbumKey1')).returns(() => track1);
-            fileMetadataFactoryMock
-                .setup((x) => x.createAsync('/home/user/Music/track1.mp3', { duration: false }))
-                .returns(() => Promise.resolve(fileMetadataStub));
-            albumArtworkGetterMock
-                .setup((x) => x.getAlbumArtworkAsync(fileMetadataStub, false, It.isAny()))
-                .returns(() => Promise.resolve(albumArtworkData1));
-            albumArtworkCacheServiceMock
-                .setup((x) => x.addArtworkDataToCacheAsync(albumArtworkData1))
-                .returns(() => Promise.resolve(undefined));
-
-            // Act
-            await albumArtworkAdder.addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync();
-
-            // Assert
-            trackRepositoryMock.verify((x) => x.disableNeedsAlbumArtworkIndexing('AlbumKey1'), Times.never());
-        });
-
-        it('should disable album artwork indexing for the given album key if the artwork was added to the cache', async () => {
-            // Arrange
-            const albumData1: AlbumData = new AlbumData();
-            albumData1.albumKey = 'AlbumKey1';
-
-            const track1: Track = new Track('/home/user/Music/track1.mp3');
-            const fileMetadataStub = new FileMetadataImplementation();
-            const albumArtworkData1: Buffer = Buffer.from([1, 2, 3]);
-            const albumArtworkCacheId1: AlbumArtworkCacheId = new AlbumArtworkCacheId(guidFactoryMock.object);
-
-            trackRepositoryMock.setup((x) => x.getAlbumDataThatNeedsIndexing('')).returns(() => [albumData1]);
-            trackRepositoryMock.setup((x) => x.getLastModifiedTrackForAlbumKeyAsync('', 'AlbumKey1')).returns(() => track1);
-            fileMetadataFactoryMock
-                .setup((x) => x.createAsync('/home/user/Music/track1.mp3', { duration: false }))
-                .returns(() => Promise.resolve(fileMetadataStub));
-            albumArtworkGetterMock
-                .setup((x) => x.getAlbumArtworkAsync(fileMetadataStub, false, It.isAny()))
-                .returns(() => Promise.resolve(albumArtworkData1));
-            albumArtworkCacheServiceMock
-                .setup((x) => x.addArtworkDataToCacheAsync(albumArtworkData1))
-                .returns(() => Promise.resolve(albumArtworkCacheId1));
-
-            // Act
-            await albumArtworkAdder.addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync();
-
-            // Assert
-            trackRepositoryMock.verify((x) => x.disableNeedsAlbumArtworkIndexing('AlbumKey1'), Times.exactly(1));
-        });
-
         it('should not add album artwork to the database if the artwork was not added to the cache', async () => {
             // Arrange
             const albumData1: AlbumData = new AlbumData();
@@ -388,7 +382,7 @@ describe('AlbumArtworkAdder', () => {
             await albumArtworkAdder.addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync();
 
             // Assert
-            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtwork(It.isAny()), Times.never());
+            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtworks(It.isAny(), It.isAny()), Times.never());
         });
 
         it('should add album artwork to the database if the artwork was added to the cache', async () => {
@@ -419,7 +413,7 @@ describe('AlbumArtworkAdder', () => {
             await albumArtworkAdder.addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync();
 
             // Assert
-            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtwork(newAlbumArtwork1), Times.exactly(1));
+            albumArtworkRepositoryMock.verify((x) => x.addAlbumArtworks([newAlbumArtwork1], ''), Times.exactly(1));
             loggerMock.verify(
                 (x) =>
                     x.info(

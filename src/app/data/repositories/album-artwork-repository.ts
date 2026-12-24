@@ -5,6 +5,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment */
 import { Injectable } from '@angular/core';
 import { DatabaseFactory } from '../database-factory';
+import { ClauseCreator } from '../clause-creator';
 import { AlbumArtwork } from '../entities/album-artwork';
 import { AlbumArtworkRepositoryBase } from './album-artwork-repository.base';
 
@@ -17,6 +18,24 @@ export class AlbumArtworkRepository implements AlbumArtworkRepositoryBase {
 
         const statement = database.prepare('INSERT INTO AlbumArtwork (AlbumKey, ArtworkID, IsManuallySet) VALUES (?, ?, ?);');
         statement.run(albumArtwork.albumKey, albumArtwork.artworkId, albumArtwork.isManuallySet);
+    }
+
+    public addAlbumArtworks(albumArtworks: AlbumArtwork[], albumKeyIndex: string): void {
+        const database: any = this.databaseFactory.create();
+
+        const statement = database.prepare('INSERT INTO AlbumArtwork (AlbumKey, ArtworkID, IsManuallySet) VALUES (?, ?, ?);');
+        const albumKeys: string[] = albumArtworks.map((x) => x.albumKey);
+        const clearFlags = database.prepare(
+            `UPDATE Track SET NeedsAlbumArtworkIndexing = 0 WHERE ${ClauseCreator.createTextInClause(`AlbumKey${albumKeyIndex}`, albumKeys)};`,
+        );
+
+        database.transaction(() => {
+            for (const albumArtwork of albumArtworks) {
+                statement.run(albumArtwork.albumKey, albumArtwork.artworkId, albumArtwork.isManuallySet);
+            }
+
+            clearFlags.run();
+        })();
     }
 
     public addAlbumArtworkIfMissing(albumArtwork: AlbumArtwork, albumKeyIndex: string): boolean {

@@ -38,4 +38,22 @@ describe('AlbumArtworkRepository online insertion', () => {
         expect(() => repository.addAlbumArtworkIfMissing(new AlbumArtwork('grouped', 'online'), '2')).toThrow('failed');
         expect(database.prepare('SELECT COUNT(*) AS count FROM AlbumArtwork').get()).toEqual({ count: 0 });
     });
+
+    it('adds several artworks and clears flags using the selected grouping', () => {
+        database.exec(`INSERT INTO Track VALUES ('primary', 'it''s grouped', 1), ('primary', 'other', 1);`);
+
+        repository.addAlbumArtworks([new AlbumArtwork('grouped', 'cover1'), new AlbumArtwork(`it's grouped`, 'cover2')], '2');
+
+        expect(database.prepare('SELECT AlbumKey, ArtworkID FROM AlbumArtwork').all()).toEqual([
+            { AlbumKey: 'grouped', ArtworkID: 'cover1' },
+            { AlbumKey: `it's grouped`, ArtworkID: 'cover2' },
+        ]);
+        expect(database.prepare('SELECT AlbumKey2 FROM Track WHERE NeedsAlbumArtworkIndexing = 1').all()).toEqual([{ AlbumKey2: 'other' }]);
+    });
+
+    it('adds no artwork if clearing flags fails', () => {
+        database.exec(`CREATE TRIGGER fail_update BEFORE UPDATE ON Track BEGIN SELECT RAISE(ABORT, 'failed'); END;`);
+        expect(() => repository.addAlbumArtworks([new AlbumArtwork('grouped', 'cover')], '2')).toThrow('failed');
+        expect(database.prepare('SELECT COUNT(*) AS count FROM AlbumArtwork').get()).toEqual({ count: 0 });
+    });
 });

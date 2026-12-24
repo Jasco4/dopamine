@@ -15,6 +15,10 @@ import { SettingsBase } from '../../common/settings/settings.base';
 import { StringUtils } from '../../common/utils/string-utils';
 import { OnlineAlbumArtworkIndexer } from './online-album-artwork-indexer';
 
+// Images are decoded in the background, so several albums at once use more CPU cores.
+const numberOfParallelAlbums: number = 4;
+const batchSize: number = 100;
+
 interface AlbumArtworkIndexingTimings extends AlbumArtworkLookupTimings {
     candidates: number;
     added: number;
@@ -93,18 +97,8 @@ export class AlbumArtworkAdder {
                 await this.notificationService.updatingAlbumArtworkAsync();
             }
 
-            for (const albumData of albumDataThatNeedsIndexing) {
-                try {
-                    await this.addAlbumArtworkAsync(albumKeyIndex, albumData.albumKey, timings);
-                } catch (e: unknown) {
-                    timings.errors++;
-                    this.logger.error(
-                        e,
-                        `Could not add album artwork for albumKey=${albumData.albumKey}`,
-                        'AlbumArtworkAdder',
-                        'addAlbumArtworkForTracksThatNeedAlbumArtworkIndexingAsync',
-                    );
-                }
+            for (let i = 0; i < albumDataThatNeedsIndexing.length; i += batchSize) {
+                await this.addBatchAsync(albumKeyIndex, albumDataThatNeedsIndexing.slice(i, i + batchSize), timings);
             }
         } catch (e: unknown) {
             timings.errors++;
@@ -116,7 +110,7 @@ export class AlbumArtworkAdder {
             );
         } finally {
             this.logger.info(
-                `Album artwork timings: total=${Math.round(performance.now() - started)} ms, ` +
+                `Album artwork timings: total=${Math.round(performance.now() - started)} ms, summed over ${numberOfParallelAlbums} albums at once: ` +
                     `track lookup=${Math.round(timings.trackLookupMilliseconds)} ms, metadata=${Math.round(timings.metadataMilliseconds)} ms, ` +
                     `embedded=${Math.round(timings.embeddedMilliseconds)} ms, external=${Math.round(timings.externalMilliseconds)} ms, ` +
                     `online=${Math.round(timings.onlineMilliseconds)} ms, cache resize/write=${Math.round(timings.cacheMilliseconds)} ms, ` +
@@ -131,10 +125,61 @@ export class AlbumArtworkAdder {
         }
     }
 
-    private async addAlbumArtworkAsync(albumKeyIndex: string, albumKey: string, timings: AlbumArtworkIndexingTimings): Promise<void> {
+    private async addBatchAsync(albumKeyIndex: string, batch: AlbumData[], timings: AlbumArtworkIndexingTimings): Promise<void> {
+        const albumArtworks: AlbumArtwork[] = [];
+
+        const cacheNextAlbumsAsync = async (): Promise<void> => {
+            let albumData: AlbumData | undefined;
+
+            while ((albumData = batch.shift()) != undefined) {
+                try {
+                    const albumArtwork: AlbumArtwork | undefined = await this.cacheAlbumArtworkAsync(
+                        albumKeyIndex,
+                        albumData.albumKey,
+                        timings,
+                    );
+
+                    if (albumArtwork != undefined) {
+                        albumArtworks.push(albumArtwork);
+                    }
+                } catch (e: unknown) {
+                    timings.errors++;
+                    this.logger.error(
+                        e,
+                        `Could not add album artwork for albumKey=${albumData.albumKey}`,
+                        'AlbumArtworkAdder',
+                        'addBatchAsync',
+                    );
+                }
+            }
+        };
+
+        await Promise.all(Array.from({ length: numberOfParallelAlbums }, cacheNextAlbumsAsync));
+
+        if (albumArtworks.length === 0) {
+            return;
+        }
+
+        const started = performance.now();
+        try {
+            this.albumArtworkRepository.addAlbumArtworks(albumArtworks, albumKeyIndex);
+            timings.added += albumArtworks.length;
+        } catch (e: unknown) {
+            timings.errors++;
+            this.logger.error(e, `Could not save ${albumArtworks.length} album artwork`, 'AlbumArtworkAdder', 'addBatchAsync');
+        } finally {
+            timings.databaseWriteMilliseconds += performance.now() - started;
+        }
+    }
+
+    private async cacheAlbumArtworkAsync(
+        albumKeyIndex: string,
+        albumKey: string,
+        timings: AlbumArtworkIndexingTimings,
+    ): Promise<AlbumArtwork | undefined> {
         if (StringUtils.isNullOrWhiteSpace(albumKey)) {
             timings.noTrack++;
-            return;
+            return undefined;
         }
 
         let started = performance.now();
@@ -147,7 +192,7 @@ export class AlbumArtworkAdder {
 
         if (track == undefined) {
             timings.noTrack++;
-            return;
+            return undefined;
         }
 
         let albumArtwork: Buffer | undefined;
@@ -166,13 +211,13 @@ export class AlbumArtworkAdder {
             }
         } catch (e: unknown) {
             timings.errors++;
-            this.logger.error(e, `Could not create file metadata for path='${track.path}'`, 'AlbumArtworkAdder', 'addAlbumArtworkAsync');
-            return;
+            this.logger.error(e, `Could not create file metadata for path='${track.path}'`, 'AlbumArtworkAdder', 'cacheAlbumArtworkAsync');
+            return undefined;
         }
 
         if (albumArtwork == undefined) {
             timings.noArtwork++;
-            return;
+            return undefined;
         }
 
         started = performance.now();
@@ -185,17 +230,9 @@ export class AlbumArtworkAdder {
 
         if (albumArtworkCacheId == undefined) {
             timings.cacheFailed++;
-            return;
+            return undefined;
         }
 
-        started = performance.now();
-        try {
-            this.trackRepository.disableNeedsAlbumArtworkIndexing(albumKey);
-            const newAlbumArtwork: AlbumArtwork = new AlbumArtwork(albumKey, albumArtworkCacheId.id);
-            this.albumArtworkRepository.addAlbumArtwork(newAlbumArtwork);
-            timings.added++;
-        } finally {
-            timings.databaseWriteMilliseconds += performance.now() - started;
-        }
+        return new AlbumArtwork(albumKey, albumArtworkCacheId.id);
     }
 }

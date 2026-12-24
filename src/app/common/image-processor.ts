@@ -57,20 +57,13 @@ export class ImageProcessor {
     }
 
     public async toResizedJpegBufferAsync(imageBuffer: Buffer, maxWidth: number, maxHeight: number, jpegQuality: number): Promise<Buffer> {
-        let image: NativeImage = nativeImage.createFromBuffer(imageBuffer);
+        const image: ImageBitmap | undefined = await this.decodeInBackgroundAsync(imageBuffer);
 
-        // NativeImage is very fast, but only supports PNG and JPG. For other formats, it returns an empty image.
-        if (!image.isEmpty()) {
-            const imageSize: Size = image.getSize();
-
-            if (imageSize.width > maxWidth || imageSize.height > maxHeight) {
-                image = image.resize({ ...this.fitSize(imageSize, maxWidth, maxHeight), quality: 'best' });
-            }
-
-            return image.toJPEG(jpegQuality);
+        if (image != undefined) {
+            return await this.toResizedJpegAsync(image, maxWidth, maxHeight, jpegQuality);
         }
 
-        // Fallback using Jimp, which is much slower than NativeImage.
+        // Fallback using Jimp, which is much slower.
         const fallbackImage = await Jimp.read(imageBuffer);
         if (fallbackImage.bitmap.width > maxWidth || fallbackImage.bitmap.height > maxHeight) {
             const size: Size = this.fitSize(fallbackImage.bitmap, maxWidth, maxHeight);
@@ -91,6 +84,34 @@ export class ImageProcessor {
         const fallbackImage = await Jimp.read(imageBuffer);
 
         return await fallbackImage.getBuffer('image/jpeg', { quality: jpegQuality });
+    }
+
+    // Unlike NativeImage, this doesn't block the window and can decode several images at the same time.
+    private async decodeInBackgroundAsync(imageBuffer: Buffer): Promise<ImageBitmap | undefined> {
+        try {
+            return await createImageBitmap(new Blob([imageBuffer as BlobPart]));
+        } catch {
+            return undefined; // Chromium doesn't support this format
+        }
+    }
+
+    private async toResizedJpegAsync(image: ImageBitmap, maxWidth: number, maxHeight: number, jpegQuality: number): Promise<Buffer> {
+        try {
+            if (image.width > maxWidth || image.height > maxHeight) {
+                const size: Size = this.fitSize(image, maxWidth, maxHeight);
+                const original: ImageBitmap = image;
+                image = await createImageBitmap(original, { resizeWidth: size.width, resizeHeight: size.height, resizeQuality: 'high' });
+                original.close();
+            }
+
+            const canvas: OffscreenCanvas = new OffscreenCanvas(image.width, image.height);
+            canvas.getContext('2d')!.drawImage(image, 0, 0);
+            const jpeg: Blob = await canvas.convertToBlob({ type: 'image/jpeg', quality: jpegQuality / 100 });
+
+            return Buffer.from(await jpeg.arrayBuffer());
+        } finally {
+            image.close();
+        }
     }
 
     private fitSize(size: Size, maxWidth: number, maxHeight: number): Size {

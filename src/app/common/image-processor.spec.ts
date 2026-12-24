@@ -15,12 +15,20 @@ jest.mock('@jsquash/webp/codec/dec/webp_dec.wasm', () => ({
 describe('ImageProcessor', () => {
     const webpBuffer = Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
     let processor: ImageProcessor;
+    let createImageBitmapMock: jest.Mock;
 
     beforeEach(() => {
         jest.clearAllMocks();
         (nativeImage.createFromBuffer as jest.Mock).mockReturnValue({ isEmpty: () => true });
         (decode as jest.Mock).mockResolvedValue({ width: 2, height: 2, data: new Uint8ClampedArray(16).fill(255) });
+        createImageBitmapMock = jest.fn().mockRejectedValue(new Error('The source image could not be decoded.'));
+        (globalThis as any).createImageBitmap = createImageBitmapMock;
         processor = new ImageProcessor(Mock.ofType<FileAccessBase>().object);
+    });
+
+    afterEach(() => {
+        delete (globalThis as any).createImageBitmap;
+        delete (globalThis as any).OffscreenCanvas;
     });
 
     it('should decode WebP artwork and resize it into a cached JPEG', async () => {
@@ -44,12 +52,32 @@ describe('ImageProcessor', () => {
 
         expect(image.bitmap.width).toEqual(expectedWidth);
         expect(image.bitmap.height).toEqual(expectedHeight);
+    });
 
-        const resize = jest.fn().mockReturnValue({ toJPEG: () => pngBuffer });
-        (nativeImage.createFromBuffer as jest.Mock).mockReturnValue({ isEmpty: () => false, getSize: () => ({ width, height }), resize });
-        await processor.toResizedJpegBufferAsync(pngBuffer, 2, 2, 80);
+    it.each([
+        [8, 4, 2, 1],
+        [4, 8, 1, 2],
+        [2, 1, 2, 1],
+    ])('should decode %ix%i artwork in the background and release it', async (width, height, expectedWidth, expectedHeight) => {
+        const bitmaps: { width: number; height: number; close: jest.Mock }[] = [];
+        createImageBitmapMock.mockImplementation((_: unknown, options?: ImageBitmapOptions) => {
+            bitmaps.push({ width: options?.resizeWidth ?? width, height: options?.resizeHeight ?? height, close: jest.fn() });
 
-        expect(resize).toHaveBeenCalledWith({ width: expectedWidth, height: expectedHeight, quality: 'best' });
+            return Promise.resolve(bitmaps.at(-1));
+        });
+        const drawImage = jest.fn();
+        const convertToBlob = jest.fn().mockResolvedValue({ arrayBuffer: () => Promise.resolve(new Uint8Array([1, 2, 3]).buffer) });
+        const offscreenCanvasMock = jest.fn().mockReturnValue({ getContext: () => ({ drawImage }), convertToBlob });
+        (globalThis as any).OffscreenCanvas = offscreenCanvasMock;
+
+        const result = await processor.toResizedJpegBufferAsync(Buffer.from('image'), 2, 2, 80);
+
+        expect(result).toEqual(Buffer.from([1, 2, 3]));
+        expect(offscreenCanvasMock).toHaveBeenCalledWith(expectedWidth, expectedHeight);
+        expect(drawImage).toHaveBeenCalledWith(bitmaps.at(-1), 0, 0);
+        expect(convertToBlob).toHaveBeenCalledWith({ type: 'image/jpeg', quality: 0.8 });
+        expect(bitmaps.length).toEqual(width > 2 || height > 2 ? 2 : 1);
+        bitmaps.forEach((x) => expect(x.close).toHaveBeenCalled());
     });
 
     it('should convert WebP artwork to JPEG without resizing', async () => {
